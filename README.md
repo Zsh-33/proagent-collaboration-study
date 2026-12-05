@@ -4,6 +4,19 @@
 
 Study of prompt-driven collaborative agents in the Overcooked-AI environment: LLM integration, persona prompts, action metrics, and dynamic frustration/trust adaptation. This is an experimental reproduction built on [PKU-Alignment/ProAgent](https://github.com/PKU-Alignment/ProAgent), pinned to [`8aa0e65`](https://github.com/PKU-Alignment/ProAgent/tree/8aa0e6563b368d2220e0ac3fff44d0d971b5715b).
 
+
+## Project presentation | 项目汇报（重点推荐）
+
+**Start here:** [View the 36-slide presentation (PDF)](docs/ProAgent-presentation.pdf) · [Download the editable PowerPoint](docs/ProAgent-presentation.pptx)
+
+The original Chinese-language practice presentation documents three stages of the project:
+
+- **Slides 3–13:** ProAgent architecture, environment reproduction, and baseline game results.
+- **Slides 14–25:** Persona prompt changes, action log examples, behavioral metrics, experimental plots, and the Leader v2 trade-off.
+- **Slides 26–35:** SAGE-inspired dynamic frustration/trust modeling, the EWMA update, and a 400-step game case.
+
+The PPTX retains the original slides, with embedded fonts and non-presenter metadata removed for public distribution. The PDF redraws slide 11's SmartArt for compatibility. Slides summarizing the ProAgent and SAGE papers report the published papers' findings; the personal practice results appear in the reproduction, persona, and dynamic-state sections. The deck is a historical record; the later code reconstruction is described below.
+
 ## Results | 历史结果
 
 | Prompt condition | Episodes | Mean wait rate | Mean redundancy | Mean action entropy |
