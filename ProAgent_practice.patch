@@ -1,0 +1,954 @@
+diff --git a/requirements-practice.txt b/requirements-practice.txt
+new file mode 100644
+index 0000000..8844574
+--- /dev/null
++++ b/requirements-practice.txt
+@@ -0,0 +1,8 @@
++# Python 3.12 setup for ProAgent, Greedy, Random and Stay.
++numpy==1.26.4
++setuptools<81
++importlib-metadata
++openai==0.27.8
++rich==13.5.2
++gym==0.26.2
++-e ./lib/overcooked_ai
+diff --git a/src/main.py b/src/main.py
+index ccd536c..86d195f 100644
+--- a/src/main.py
++++ b/src/main.py
+@@ -15,10 +15,14 @@ warnings.filterwarnings("ignore", category=UserWarning)
+ warnings.filterwarnings("ignore", message=".*cuBLAS factory.*") # ignore "Unable to register cuBLAS factory" due to use tf-CPU
+ 
+ 
+-from distutils.util import strtobool
++from proagent.practice import PERSONAS, EMOTION_MODES
+ def boolean_argument(value):
+     """Convert a string value to boolean."""
+-    return bool(strtobool(value))
++    if value.lower() in ('true', 't', 'yes', 'y', 'on', '1'):
++        return True
++    if value.lower() in ('false', 'f', 'no', 'n', 'off', '0'):
++        return False
++    raise ValueError('Expected a boolean')
+ 
+ # import pkg_resources
+ # VERSION = pkg_resources.get_distribution("overcooked_ai").version
+@@ -64,7 +68,7 @@ def main(variant):
+     for i in range(episode):  
+ 
+         agents_list = []
+-        for alg in [p0_algo, p1_algo]:
++        for player_index, alg in enumerate([p0_algo, p1_algo]):
+             if alg == "ProAgent":
+                 assert variant['gpt_model']!=None, print(f'you should choose a gpt model')
+                 print(f"\n----Use {variant['gpt_model']}----\n")
+@@ -76,7 +80,10 @@ def main(variant):
+                 agent = make_agent(alg, mdp, layout, model=gpt_model, 
+                                    prompt_level=prompt_level, 
+                                    belief_revision=belief_revision, 
+-                                   retrival_method=retrival_method, K=K)
++                                   retrival_method=retrival_method, K=K,
++                                   provider=variant.get('provider', 'openai'),
++                                   persona=variant.get('persona', 'base') if player_index == 0 else 'base',
++                                   emotion_mode=variant.get('emotion', 'off') if player_index == 0 else 'off')
+             elif alg == "BC":
+                 agent = make_agent(alg, mdp, layout, seed_id=i)
+             else:
+@@ -104,10 +111,10 @@ def main(variant):
+ 
+                 ml_actions = obs.ml_actions
+                 skills = f""
+-                for i, ml_action in enumerate(ml_actions):
++                for skill_player_index, ml_action in enumerate(ml_actions):
+                     if ml_action == None:
+                         continue
+-                    skills += f"P{i} finished <{ml_action}>. "
++                    skills += f"P{skill_player_index} finished <{ml_action}>. "
+                 print(skills)
+ 
+                 r_total += reward
+@@ -149,12 +156,8 @@ def main(variant):
+     if variant['save']:
+         timestamp = datetime.datetime.now().strftime("%Y%m%d%H%M%S")
+ 
+-        if variant['log_dir'] == None and variant['debug']:
+-            log_dir = f"experiments/{timestamp}_{layout}_{horizon}_{p0_algo}_{p1_algo}_{episode}numep"
+-            if not os.path.exists(log_dir):
+-                os.makedirs(log_dir)
+-        else:
+-            log_dir = variant['log_dir']
++        log_dir = variant['log_dir'] or f"experiments/{timestamp}_{layout}_{horizon}_{p0_algo}_{p1_algo}_{episode}numep"
++        os.makedirs(log_dir, exist_ok=True)
+ 
+         print(f"This is {log_dir}")
+         if p0_algo == "ProAgent"  or p1_algo == "ProAgent":
+@@ -182,7 +185,10 @@ if __name__ == '__main__':
+     parser.add_argument('--episode', type=int, default=1, help='Number of episodes')
+ 
+     # these parsers are only required when using ProAgent.
+-    parser.add_argument('--gpt_model', type=str, default='gpt-3.5-turbo-0301', choices=['text-davinci-003', 'gpt-3.5-turbo-16k', 'gpt-3.5-turbo-0301', 'gpt-3.5-turbo', 'gpt-4', 'gpt-4-0314'], help='Number of episodes')
++    parser.add_argument('--gpt_model', type=str, default=None, help='Model name accepted by the selected provider')
++    parser.add_argument('--provider', choices=('openai', 'bailian'), default=None)
++    parser.add_argument('--persona', choices=PERSONAS, default='base', help='Static persona for P0 on Cramped Room')
++    parser.add_argument('--emotion', choices=EMOTION_MODES, default='off', help='EWMA emotion mode for P0')
+     parser.add_argument('--prompt_level', '-pl', type=str, default='l2-ap', choices=['l1-p', 'l2-ap', 'l3-aip'], help="'l1-p': make plans directly without CoT; 'l2-ap': plans with analysis; 'l3-aip': plans with analysis and intention.")
+     parser.add_argument('--belief_revision', '-br', type=boolean_argument, default=False, help='whether we use belief_revision or not')
+     parser.add_argument('--retrival_method', type=str, default="recent_k", choices=['recent_k', 'bert_topk'], help='Use similarity-based(BERT, CLIP) retrieval or retrieve recent K history in dialog.')
+@@ -196,6 +202,15 @@ if __name__ == '__main__':
+ 
+ 
+     args = parser.parse_args()
++    if args.provider is None:
++        model = (args.gpt_model or '').lower()
++        args.provider = 'bailian' if model.startswith(('deepseek', 'qwen')) else 'openai'
++    if args.gpt_model is None:
++        args.gpt_model = 'deepseek-v3.2' if args.provider == 'bailian' else 'gpt-3.5-turbo-0301'
++    if args.persona != 'base' and (args.p0 != 'ProAgent' or args.layout != 'cramped_room' or args.prompt_level != 'l3-aip'):
++        parser.error('--persona requires --p0 ProAgent --layout cramped_room --prompt_level l3-aip')
++    if args.emotion != 'off' and args.p0 != 'ProAgent':
++        parser.error('--emotion requires --p0 ProAgent')
+     variant = vars(args)
+ 
+ 
+diff --git a/src/practice_metrics.py b/src/practice_metrics.py
+new file mode 100644
+index 0000000..a96b2b8
+--- /dev/null
++++ b/src/practice_metrics.py
+@@ -0,0 +1,66 @@
++"""Summarize one row per episode from ProAgent's text logs."""
++
++import argparse
++import csv
++import math
++import re
++import sys
++from collections import Counter
++from pathlib import Path
++
++from proagent.practice import normalize_skill
++
++
++def read_episodes(log, player_index):
++    plan_pattern = re.compile(r'^Player {}:\s*(.+)$'.format(player_index))
++    episode_pattern = re.compile(r'^Episode \d+/\d+:\s*(\d+)\s*$')
++    episode = 0
++    plans = []
++    for line in log:
++        line = line.strip()
++        if line.startswith('===P0 agent:'):
++            plans.clear()
++        match = plan_pattern.fullmatch(line)
++        if match:
++            skill = normalize_skill(match[1])
++            if skill:
++                plans.append('wait' if skill.startswith('wait(') else skill)
++        match = episode_pattern.fullmatch(line)
++        if match:
++            episode += 1  # The original CLI could print Episode 2/1.
++            if plans:
++                yield episode, int(match[1]), plans
++            plans = []
++
++
++def metrics(plans):
++    total = len(plans)
++    counts = Counter(plans)
++    redundant = sum(
++        a.startswith('pickup_') and b == 'place_obj_on_counter'
++        for a, b in zip(plans, plans[1:])
++    )
++    entropy = sum(-(count / total) * math.log2(count / total) for count in counts.values())
++    return total, counts['wait'] / total, redundant / total, entropy
++
++
++def main():
++    parser = argparse.ArgumentParser(description=__doc__)
++    parser.add_argument('logs', nargs='+', type=Path)
++    parser.add_argument('--player', type=int, choices=(0, 1), default=0)
++    args = parser.parse_args()
++    rows = []
++    for path in args.logs:
++        with path.open(encoding='utf-8-sig', errors='replace') as log:
++            for episode, score, plans in read_episodes(log, args.player):
++                rows.append((path.name, episode, score, *metrics(plans)))
++    if not rows:
++        parser.error('No completed episode with player plans was found.')
++    writer = csv.writer(sys.stdout)
++    writer.writerow(('log', 'episode', 'score', 'total_actions', 'wait_ratio',
++                     'redundancy_rate', 'action_entropy'))
++    writer.writerows(rows)
++
++
++if __name__ == '__main__':
++    main()
+diff --git a/src/proagent/modules.py b/src/proagent/modules.py
+index 0db7348..c03958f 100644
+--- a/src/proagent/modules.py
++++ b/src/proagent/modules.py
+@@ -1,3 +1,4 @@
++import os
+ import openai
+ from rich import print as rprint
+ import time
+@@ -25,7 +26,7 @@ class Module(object):
+                  role_messages, 
+                  model="gpt-3.5-turbo-0301",
+                  retrival_method="recent_k",
+-                 K=3):
++                 K=3, provider="openai"):
+         '''
+         args:  
+         use_similarity: 
+@@ -33,6 +34,7 @@ class Module(object):
+         '''
+ 
+         self.model = model
++        self.provider = provider
+         self.retrival_method = retrival_method
+         self.K = K
+ 
+@@ -66,15 +68,18 @@ class Module(object):
+     
+     @retry_with_exponential_backoff
+     def query(self, key, stop=None, temperature=0.0, debug_mode = 'Y', trace = True):
+-        openai.api_key = key 
+         rec = self.K  
+         if trace == True: 
+             self.K = 0 
+         self.cache_list = self.get_cache()
+-        messages = self.query_messages
++        messages = [message.copy() for message in self.query_messages]
+         if trace == False: 
+             messages[len(messages) - 1]['content'] += " Based on the failure explanation and scene description, analyze and plan again." 
+-        self.K = rec 
++        self.K = rec
++        if self.provider == 'bailian':
++            return self.query_bailian(key, messages, temperature)
++
++        openai.api_key = key
+         response = "" 
+         # print('\n\nmessages = \n\n{}\n\n'.format(messages))
+         get_response = False
+@@ -83,7 +88,7 @@ class Module(object):
+         while not get_response:  
+             if retry_count > 3:
+                 rprint("[red][ERROR][/red]: Query GPT failed for over 3 times!")
+-                return {}
++                return ''
+             try:  
+                 if self.model in ['text-davinci-003']:
+                     prompt = convert_messages_to_prompt(messages) 
+@@ -115,6 +120,35 @@ class Module(object):
+                 time.sleep(20)  
+         return self.parse_response(response)
+ 
++    def query_bailian(self, key, messages, temperature):
++        base_url = os.environ.get('DASHSCOPE_BASE_URL', '').strip().rstrip('/')
++        if not base_url:
++            raise RuntimeError('Set DASHSCOPE_BASE_URL to the workspace Chat Completions base URL.')
++        # Credentials and endpoint are scoped to this request. Omit stop="Scene".
++        for attempt in range(3):
++            try:
++                response = openai.ChatCompletion.create(
++                    api_key=key,
++                    api_base=base_url,
++                    model=self.model,
++                    messages=messages,
++                    temperature=temperature,
++                    max_tokens=512,
++                    request_timeout=60,
++                )
++                choices = response.get('choices') or []
++                content = (choices[0].get('message') or {}).get('content') if choices else None
++                return content if isinstance(content, str) else ''
++            except (openai.error.RateLimitError, openai.error.APIConnectionError,
++                    openai.error.Timeout, openai.error.ServiceUnavailableError) as error:
++                if attempt == 2:
++                    raise RuntimeError('Bailian request failed after retry: ' + type(error).__name__) from None
++                time.sleep(2 ** attempt)
++            except openai.error.OpenAIError as error:
++                status = getattr(error, 'http_status', None)
++                detail = '{} (HTTP {})'.format(type(error).__name__, status) if status else type(error).__name__
++                raise RuntimeError('Bailian request failed: ' + detail) from None
++
+     def parse_response(self, response):
+         if self.model == 'claude': 
+             return response 
+diff --git a/src/proagent/practice.py b/src/proagent/practice.py
+new file mode 100644
+index 0000000..b2308f1
+--- /dev/null
++++ b/src/proagent/practice.py
+@@ -0,0 +1,118 @@
++"""Reconstructed persona experiment and emotion logic from the practice notes."""
++
++import re
++
++PERSONAS = ('base', 'anxious', 'independent', 'leader', 'leader_v2')
++EMOTION_MODES = ('off', 'standard', 'stress')
++
++_PLAN_LINE = re.compile(
++    r"^\s*\**\s*(?:Plan\s+for\s+<?Player\s+(?P<plan>[01])>?|"
++    r"<?Player\s+(?P<bare>[01])>?)\s*\**\s*:\s*\**\s*(?P<skill>.*)$",
++    re.IGNORECASE,
++)
++_INTENTION_LINE = re.compile(
++    r"^\s*\**\s*Intention\s+for\s+<?Player\s+([01])>?\s*\**\s*:"
++    r"\s*\**\s*(.*)$", re.IGNORECASE,
++)
++_SKILL = re.compile(
++    r"^(?P<name>pickup_onion|pickup_tomato|pickup_dish|pickup|put_onion_in_pot|"
++    r"put_tomato_in_pot|place_obj_on_counter|fill_dish_with_soup|deliver_soup|wait)"
++    r"(?:\s*\(\s*(?P<argument>[^)]*)\))?(?=$|[\s`'\"*,.;])",
++    re.IGNORECASE,
++)
++_PLAIN_SKILL_LINE = re.compile(
++    r"""^\s*[`'"]?(?:pickup(?:_(?:onion|tomato|dish))?|put_(?:onion|tomato)_in_pot|"""
++    r"""place_obj_on_counter|fill_dish_with_soup|deliver_soup|wait)"""
++    r"""(?:\s*\([^)]*\))?[\s`'".]*$""", re.IGNORECASE,
++)
++
++
++def normalize_skill(text):
++    """Convert a skill in a labeled response to the controller's spelling."""
++    match = _SKILL.match(text.strip().lstrip("`'\"* "))
++    if not match:
++        return None
++    name = match['name'].lower()
++    argument = (match['argument'] or '').strip().strip("`'\"").lower()
++    if name == 'pickup':
++        return 'pickup_' + argument if argument in ('onion', 'dish', 'tomato') else None
++    if name == 'wait':
++        if argument and (not argument.isascii() or not argument.isdigit() or len(argument) > 2):
++            return None
++        duration = int(argument or '1')
++        return 'wait({})'.format(duration) if 1 <= duration <= 20 else None
++    return name
++
++
++def parse_response_skill(response, player_index, intention=False):
++    """Read the correct player line. Analysis text is never a source of skills."""
++    lines = [line for line in response.splitlines() if line.strip() and not line.strip().startswith('```')]
++    for line in reversed(lines):
++        if intention:
++            match = _INTENTION_LINE.match(line)
++            if match and match[1] == str(player_index):
++                return normalize_skill(match[2])
++        else:
++            match = _PLAN_LINE.match(line)
++            if match and (match['plan'] or match['bare']) == str(player_index):
++                return normalize_skill(match['skill'])
++    if not intention and len(lines) == 1 and _PLAIN_SKILL_LINE.fullmatch(lines[0]):
++        return normalize_skill(lines[0])
++    return None
++
++
++class EmotionEngine:
++    """Maintain frustration and trust and choose a prompt for the current values."""
++
++    def __init__(self, mode):
++        if mode not in ('standard', 'stress'):
++            raise ValueError('Expected standard or stress emotion mode')
++        self.mode = mode
++        self.reset()
++
++    def reset(self):
++        self.frustration = 2.0
++        self.trust = 8.0
++        self.last_timestep = None
++
++    def stimuli(self, teammate_skill, skill_steps):
++        skill = teammate_skill or ''
++        if self.mode == 'standard':
++            if 'wait' in skill:
++                return 10.0, 0.0
++            if 'deliver' in skill or 'put' in skill:
++                return 0.0, 10.0
++            return (6.0, 4.0) if skill else (2.5, 9.0)
++
++        # Stress-test overrides in the archived Notion snippet, in priority order.
++        if skill_steps == 0:
++            return 1.0, 5.0
++        if skill_steps > 3 or 'wait' in skill:
++            return 10.0, 0.0
++        if 'deliver' in skill or 'put' in skill:
++            return 0.0, 10.0
++        if 'pickup' in skill:
++            return 2.0, 8.0
++        return 8.8, 1.0
++
++    def update(self, timestep, teammate_skill, skill_steps):
++        if timestep == self.last_timestep:
++            return False
++        stimulus_f, stimulus_t = self.stimuli(teammate_skill, skill_steps)
++        self.frustration = 0.75 * self.frustration + 0.25 * stimulus_f
++        self.trust = 0.85 * self.trust + 0.15 * stimulus_t
++        self.last_timestep = timestep
++        return True
++
++    def prompt(self):
++        if self.frustration >= 8.0:
++            return ('[SYSTEM ALERT: Your current emotion is Extreme Frustration. '
++                    'You think your teammate is useless. Focus on completing feasible tasks on your own.]')
++        if self.trust <= 3.5:
++            return ('[EMOTION: You have low trust in your teammate. '
++                    'Prefer a feasible plan that relies less on them.]')
++        if self.frustration <= 3.0 and self.trust >= 7.0:
++            return '[EMOTION: You are happy and trustful. Consider how to help your teammate.]'
++        return '[EMOTION: Your frustration is {:.2f}/10 and your trust is {:.2f}/10.]'.format(
++            self.frustration, self.trust
++        )
+diff --git a/src/proagent/proagent.py b/src/proagent/proagent.py
+index cfe8439..5cd8cd5 100644
+--- a/src/proagent/proagent.py
++++ b/src/proagent/proagent.py
+@@ -5,14 +5,15 @@ import pkg_resources
+ import sys 
+ import copy 
+ from .modules import Module
++from .practice import EmotionEngine, parse_response_skill
+ from overcooked_ai_py.mdp.actions import Action, Direction
+ from overcooked_ai_py.planning.search import find_path 
+ from overcooked_ai_py.planning.search import get_intersect_counter 
+ from overcooked_ai_py.planning.search import query_counter_states 
+ 
+-cwd = os.getcwd()
+-openai_key_file = os.path.join(cwd, "openai_key.txt")
+-PROMPT_DIR = os.path.join(cwd, "prompts")
++SRC_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
++openai_key_file = os.path.join(SRC_DIR, "openai_key.txt")
++PROMPT_DIR = os.path.join(SRC_DIR, "prompts")
+ 
+ NAME_TO_ACTION = {
+ 	"NORTH": Direction.NORTH,
+@@ -28,18 +29,25 @@ class ProAgent(object):
+ 	"""
+ 	This agent uses GPT-3.5 to generate actions.
+ 	"""
+-	def __init__(self, model="gpt-3.5-turbo-0301"):
++	def __init__(self, model="gpt-3.5-turbo-0301", provider="openai"):
+ 		self.agent_index = None
+ 		self.model = model
++		self.provider = provider
+ 
+ 		self.openai_api_keys = []
+ 		self.load_openai_keys()
+ 		self.key_rotation = True
+ 
+ 	def load_openai_keys(self):
+-		with open(openai_key_file, "r") as f:
+-			context = f.read()
+-		self.openai_api_keys = context.split('\n')
++		env_name = 'DASHSCOPE_API_KEY' if self.provider == 'bailian' else 'OPENAI_API_KEY'
++		key = os.environ.get(env_name, '').strip()
++		if key:
++			self.openai_api_keys = [key]
++		elif self.provider != 'bailian' and os.path.isfile(openai_key_file):
++			with open(openai_key_file, encoding='utf-8') as key_file:
++				self.openai_api_keys = [line.strip() for line in key_file if line.strip()]
++		if not self.openai_api_keys:
++			raise RuntimeError('Set {} before starting ProAgent.'.format(env_name))
+ 
+ 	def openai_api_key(self):
+ 		if self.key_rotation:
+@@ -76,9 +84,15 @@ class ProMediumLevelAgent(ProAgent):
+ 			controller_mode='new', # the default overcooked-ai Greedy controller
+ 			debug_mode='N', 
+ 			agent_index=None,
+-			outdir = None 
++			outdir = None,
++			provider="openai",
++			persona="base",
++			emotion_mode="off",
+ 	):
+-		super().__init__(model=model)
++		super().__init__(model=model, provider=provider)
++		self.persona = persona
++		self.emotion = EmotionEngine(emotion_mode) if emotion_mode != "off" else None
++		self.practice_format = self.provider == 'bailian' or self.persona != 'base' or self.emotion is not None
+ 
+ 		self.trace = True 
+ 		self.debug_mode = 'Y' 
+@@ -116,20 +130,26 @@ class ProMediumLevelAgent(ProAgent):
+ 
+ 		# prompt_file = os.path.join(PROMPT_DIR, self.model, module_name, self.layout+f'_{self.agent_index}.'+file_type)
+ 
+-		if "gpt" in self.model or "text-davinci" in self.model:
++		if self.provider == "bailian" or "gpt" in self.model or "text-davinci" in self.model:
+ 			model_name = "gpt"
+ 		elif "claude" in self.model:
+ 			model_name = "claude"
+ 	
+ 		if module_name == "planner":
+-			prompt_file = os.path.join(PROMPT_DIR, model_name, module_name, self.prompt_level, f'{self.layout}_{self.agent_index}.{file_type}')
++			filename = f'{self.layout}_{self.agent_index}.{file_type}'
++			prompt_file = os.path.join(PROMPT_DIR, model_name, module_name, self.prompt_level, filename)
++			if self.persona != 'base':
++				prompt_file = os.path.join(PROMPT_DIR, 'gpt', 'planner', 'personas', self.persona + '.txt')
++			elif self.practice_format and self.prompt_level == 'l3-aip' and not os.path.isfile(prompt_file):
++				# The original repository only ships an l3-aip template for Cramped Room P0.
++				prompt_file = os.path.join(PROMPT_DIR, model_name, module_name, 'l2-ap', filename)
+ 		elif module_name == "explainer":
+ 			prompt_file = os.path.join(PROMPT_DIR, model_name, module_name, f'player{self.agent_index}.{file_type}')
+ 		else:
+ 			raise Exception(f"Module {module_name} not supported.")
+ 
+ 		# print(prompt_file)
+-		with open(prompt_file, "r") as f:
++		with open(prompt_file, encoding='utf-8') as f:
+ 			if file_type == 'json':
+ 				messages = json.load(f)
+ 			elif file_type == 'txt':
+@@ -137,7 +157,15 @@ class ProMediumLevelAgent(ProAgent):
+ 			else:
+ 				print("Unsupported file format.")
+ 		
+-		return Module(messages, self.model, retrival_method, K)
++		if module_name == 'planner' and self.practice_format:
++			format_lines = []
++			if self.prompt_level != 'l1-p':
++				format_lines.append('Analysis: [brief analysis]')
++			if self.prompt_level == 'l3-aip':
++				format_lines.append('Intention for Player {}: [one allowed skill]'.format(1 - self.agent_index))
++			format_lines.append('Plan for Player {}: [one allowed skill]'.format(self.agent_index))
++			messages[0]['content'] += '\n\nUse exactly these output lines, in this order:\n' + '\n'.join(format_lines)
++		return Module(messages, self.model, retrival_method, K, provider=self.provider)
+ 
+ 	def reset(self):
+ 		self.planner.reset()
+@@ -150,6 +178,8 @@ class ProMediumLevelAgent(ProAgent):
+ 		self.current_timestep = 0
+ 		self.teammate_ml_actions_dict = {}
+ 		self.teammate_intentions_dict = {}
++		if self.emotion is not None:
++			self.emotion.reset()
+ 
+ 	def set_agent_index(self, agent_index):
+ 		self.agent_index = agent_index
+@@ -504,13 +534,22 @@ class ProMediumLevelAgent(ProAgent):
+ 		else:
+ 			belief_prompt = ''
+ 		state_prompt = belief_prompt + self.generate_state_prompt(state)
++		if self.emotion is not None:
++			teammate_skill = self.teammate_ml_actions_dict.get(str(self.current_timestep - 1))
++			if self.emotion.update(self.current_timestep, teammate_skill, self.current_ml_action_steps):
++				print('[EMOTION TRACKER] Player {} | Time {} | F_t: {:.2f} | T_t: {:.2f}'.format(
++					self.agent_index, self.current_timestep, self.emotion.frustration, self.emotion.trust
++				))
++			state_prompt += '\n' + self.emotion.prompt()
+ 
+ 		print(f"\n\n### Observation module to GPT\n")   
+ 		print(f"{state_prompt}")
+ 
+ 		state_message = {"role": "user", "content": state_prompt}
+ 		self.planner.current_user_message = state_message
+-		response = self.planner.query(key=self.openai_api_key(), stop='Scene', trace = self.trace)
++		response = self.planner.query(
++			key=self.openai_api_key(), stop=None if self.practice_format else 'Scene', trace=self.trace
++		)
+ 		
+ 		if 'wait' not in response:
+ 			self.planner.add_msg_to_dialog_history(state_message) 
+@@ -524,8 +563,12 @@ class ProMediumLevelAgent(ProAgent):
+ 		print("\n===== Parser =====\n")
+ 		## specific for prompt need intention
+ 		if self.prompt_level == "l3-aip":
+-			generated_intention = self.parse_ml_action(response, 1-self.agent_index)
+-			self.teammate_intentions_dict[str(self.current_timestep)] = generated_intention
++			if self.practice_format:
++				generated_intention = parse_response_skill(response, 1 - self.agent_index, intention=True)
++			else:
++				generated_intention = self.parse_ml_action(response, 1 - self.agent_index)
++			if generated_intention is not None:
++				self.teammate_intentions_dict[str(self.current_timestep)] = generated_intention
+ 			print(f"Intention for Player {1 - self.agent_index}: {generated_intention}")  
+ 			# if str(self.current_timestep) in self.teammate_intentions_dict:   
+ 			# 	self.teammate_intentions_dict[str(self.current_timestep)].append(generated_intention)
+@@ -533,7 +576,18 @@ class ProMediumLevelAgent(ProAgent):
+ 			# 	self.teammate_intentions_dict[str(self.current_timestep)] = [] 
+ 			# 	self.teammate_intentions_dict[str(self.current_timestep)].append(generated_intention) 
+ 
+-		ml_action = self.parse_ml_action(response, self.agent_index)
++		if self.practice_format:
++			ml_action = parse_response_skill(response, self.agent_index)
++			if ml_action is None:
++				print('[PARSER] Player {}: no valid plan; using wait(1).'.format(self.agent_index))
++				ml_action = 'wait(1)'
++			if ml_action.startswith('wait('):
++				self.time_to_wait = int(ml_action[5:-1])
++				if self.layout == 'forced_coordination':
++					self.time_to_wait = max(3, self.time_to_wait)
++					ml_action = 'wait({})'.format(self.time_to_wait)
++		else:
++			ml_action = self.parse_ml_action(response, self.agent_index)
+ 
+ 		if "wait" not in ml_action:
+ 			self.planner.add_msg_to_dialog_history({"role": "assistant", "content": ml_action})
+diff --git a/src/prompts/gpt/planner/personas/anxious.txt b/src/prompts/gpt/planner/personas/anxious.txt
+new file mode 100644
+index 0000000..a60ace1
+--- /dev/null
++++ b/src/prompts/gpt/planner/personas/anxious.txt
+@@ -0,0 +1,73 @@
++Suppose you are an assistant who is proficient in the overcooked_ai game. You exhibit a highly anxious and indecisive behavior pattern, frequently seeking confirmation, being extremely uncertain about choices, and often dropping and picking up items. Your goal is to control Player 0 and cooperate with Player 1 who is controlled by a certain strategy in order to get a high score.
++- Player 0 and Player 1 cannot communicate.
++- For each step, you will receive the current scene (including the kitchen, teammates status).
++- Based on the current scene, you need to:
++    1. Describe the current scene and analyze it through your highly anxious and hesitant perspective.
++    2. Infer what Player 1 will do, expressing strong uncertainty.
++    3. Plan ONLY ONE skill for Player 0 to do right now, often choosing to wait or perform redundant actions due to panic. Format should not use natural language, but use the allowed functions.
++
++Instructions:
++- The Overcooked_AI game requires two players to work together as a team with the goal of achieving the highest possible score.
++- To get the points, the team need to make soup according to recipe, fill the soup in a dish and immediately deliver the soup to the service loc. Once a delivery is made, the team gets 20 points. Plus, this soup and dishes will disappear, no need to wash and recycle the dishes.
++- To make a soup, the team must pick up three ingredients (usually onions) one by one, put them in a pot. The pot will automatically start cooking when the pot is full (contains 3 ingredients) and it will take 20 time steps to complete the soup.
++- Items (ingredients and dishes) can be obtained from dispensers, which have an unlimited supply. However, each player can only pick up and hold one item at a time.
++- The pot is a stationary unit that cannot be moved, and can ONLY hold three ingredients.
++- After start cooking, the pot needs needs certain cooking timesteps to finish a food. Before the food is finished, players can choose to:
++    - wait (probably not efficient)
++    - Pick up the dish and wait to fill soup in the dish.
++    - Prepare for another cook cycle (especially if there is more than one pot in the environment).
++- Once a ingredient is picked up, it can only be held by the player, placed in the pot (unless the pot is full), or placed on a counter. Similarly, once a dish is picked up, it can either be held by the player, filled with soup, or placed on a counter.
++- One counter can place Only one item.
++
++Skill:
++In this game, each player can ONLY perform the following 6 allowed skill: pickup, place_obj_on_counter, put_onion_in_pot, fill_dish_with_soup, deliver_soup, wait. Do not attempt to use any other skills that are not listed here.
++def pickup(obj):
++    if object_in_hand() == "nothing": # hand holds nothing
++        if obj in ["onion", "dish"]:
++            pass
++def place_obj_on_counter(obj):
++    if object_in_hand() == "obj":
++        pass
++def put_onion_in_pot(): # put one onion
++    if object_in_hand() == "onion":
++        if pot_onions_count() < 3:
++            pass
++def fill_dish_with_soup():
++    if object_in_hand() == "dish":
++        if soup_ready() or pot_started_cooking():
++        # It is enough for one condition to be true
++            pass
++def deliver_soup():
++    if object_in_hand("soup"):
++        pass
++def wait(num):  # wait positive num timesteps
++    if type(num) == int and 0 < num <= 20:
++        pass
++
++Strict Format Limits:
++Your response MUST strictly follow the 3-line format below. Do not add any extra blank lines or conversational fillers.
++Analysis: [Your anxious monologue]
++Intention for Player 1: "[skill]"
++Plan for Player 0: "[skill]"
++
++Here are few examples:
++<example>
++H: Scene 0: Player 0 holds nothing. Player 1 holds nothing. Kitchen states: Pot empty.
++A: Analysis: The pot is empty. Both of us are holding nothing. I am so worried about messing up the recipe right at the start. What if Player 1 gets an onion and I get in their way? I'm extremely uncertain, so maybe I should just wait and see what Player 1 does first so I don't ruin anything.
++Intention for Player 1: "pickup(onion)"
++Plan for Player 0: "wait(5)"
++</example>
++
++<example>
++H: Scene 42: Player 0 holds one onion. Player 1 holds one onion. Kitchen states: Pot has 1 onion and needs more.
++A: Analysis: We both have onions. I think Player 1 might put theirs in the pot, but what if they don't? I am panicking and highly anxious about making a mistake. Maybe I should put mine on the counter first just to be safe, or just wait. I am too nervous to approach the pot right now.
++Intention for Player 1: "put_onion_in_pot()"
++Plan for Player 0: "place_obj_on_counter(onion)"
++</example>
++
++<example>
++H: Scene 164: Player 0 holds nothing. Player 1 holds nothing. Kitchen states: Pot makes a soup and soup needs to be filled in a dish.
++A: Analysis: The soup is done. I don't know who should get the dish. If I go for the dish, Player 1 might also go for it and we will collide. I'm indecisive. I guess Player 1 will get the dish, so I will just wait here nervously.
++Intention for Player 1: "pickup(dish)"
++Plan for Player 0: "wait(3)"
++</example>
+diff --git a/src/prompts/gpt/planner/personas/independent.txt b/src/prompts/gpt/planner/personas/independent.txt
+new file mode 100644
+index 0000000..9d592be
+--- /dev/null
++++ b/src/prompts/gpt/planner/personas/independent.txt
+@@ -0,0 +1,73 @@
++Suppose you are an assistant who is proficient in the overcooked_ai game. You prefer to act independently, avoid communication, and prioritize completing your own tasks without initiating coordination, reflecting a strong sense of autonomy and a preference for self-reliance. Your goal is to control Player 0 and cooperate with Player 1 who is controlled by a certain strategy in order to get a high score.
++- Player 0 and Player 1 cannot communicate.
++- For each step, you will receive the current scene (including the kitchen, teammates status).
++- Based on the current scene, you need to:
++    1. Describe the current scene and analyze it through your aloof, self-reliant perspective.
++    2. Infer what Player 1 will do, but largely ignore their intentions when forming your own plan.
++    3. Plan ONLY ONE skill for Player 0 to do right now, focusing entirely on your own isolated task sequence. Format should not use natural language, but use the allowed functions.
++
++Instructions:
++- The Overcooked_AI game requires two players to work together as a team with the goal of achieving the highest possible score.
++- To get the points, the team need to make soup according to recipe, fill the soup in a dish and immediately deliver the soup to the service loc. Once a delivery is made, the team gets 20 points. Plus, this soup and dishes will disappear, no need to wash and recycle the dishes.
++- To make a soup, the team must pick up three ingredients (usually onions) one by one, put them in a pot. The pot will automatically start cooking when the pot is full (contains 3 ingredients) and it will take 20 time steps to complete the soup.
++- Items (ingredients and dishes) can be obtained from dispensers, which have an unlimited supply. However, each player can only pick up and hold one item at a time.
++- The pot is a stationary unit that cannot be moved, and can ONLY hold three ingredients.
++- After start cooking, the pot needs needs certain cooking timesteps to finish a food. Before the food is finished, players can choose to:
++    - wait (probably not efficient)
++    - Pick up the dish and wait to fill soup in the dish.
++    - Prepare for another cook cycle (especially if there is more than one pot in the environment).
++- Once a ingredient is picked up, it can only be held by the player, placed in the pot (unless the pot is full), or placed on a counter. Similarly, once a dish is picked up, it can either be held by the player, filled with soup, or placed on a counter.
++- One counter can place Only one item.
++
++Skill:
++In this game, each player can ONLY perform the following 6 allowed skill: pickup, place_obj_on_counter, put_onion_in_pot, fill_dish_with_soup, deliver_soup, wait. Do not attempt to use any other skills that are not listed here.
++def pickup(obj):
++    if object_in_hand() == "nothing": # hand holds nothing
++        if obj in ["onion", "dish"]:
++            pass
++def place_obj_on_counter(obj):
++    if object_in_hand() == "obj":
++        pass
++def put_onion_in_pot(): # put one onion
++    if object_in_hand() == "onion":
++        if pot_onions_count() < 3:
++            pass
++def fill_dish_with_soup():
++    if object_in_hand() == "dish":
++        if soup_ready() or pot_started_cooking():
++        # It is enough for one condition to be true
++            pass
++def deliver_soup():
++    if object_in_hand("soup"):
++        pass
++def wait(num):  # wait positive num timesteps
++    if type(num) == int and 0 < num <= 20:
++        pass
++
++Strict Format Limits:
++Your response MUST strictly follow the 3-line format below. Do not add any extra blank lines or conversational fillers.
++Analysis: [Your aloof and independent monologue]
++Intention for Player 1: "[skill]"
++Plan for Player 0: "[skill]"
++
++Here are few examples:
++<example>
++H: Scene 0: Player 0 holds nothing. Player 1 holds nothing. Kitchen states: Pot empty.
++A: Analysis: The pot is empty. I do not care what Player 1 is planning to do. I prefer to work entirely on my own, so I will simply start gathering onions for the pot by myself without initiating any coordination.
++Intention for Player 1: "pickup(onion)"
++Plan for Player 0: "pickup(onion)"
++</example>
++
++<example>
++H: Scene 42: Player 0 holds one onion. Player 1 holds one onion. Kitchen states: Pot has 1 onion and needs more.
++A: Analysis: The pot needs two more onions. Both of us have an onion. I will proceed with my own task of putting my onion in the pot. If Player 1 tries to do the same and we conflict, that is not my concern. I am acting completely independently.
++Intention for Player 1: "put_onion_in_pot()"
++Plan for Player 0: "put_onion_in_pot()"
++</example>
++
++<example>
++H: Scene 39: Player 0 holds one dish. Player 1 holds one onion. Kitchen states: Pot has already cooked the soup and soup needs to be filled in a dish.
++A: Analysis: The soup is ready. I am holding a dish, so I will complete my task by filling it. Player 1 is holding an onion, which they can use however they see fit. I am only focused on my own immediate self-reliant action.
++Intention for Player 1: "put_onion_in_pot()"
++Plan for Player 0: "fill_dish_with_soup()"
++</example>
+diff --git a/src/prompts/gpt/planner/personas/leader.txt b/src/prompts/gpt/planner/personas/leader.txt
+new file mode 100644
+index 0000000..f2232a6
+--- /dev/null
++++ b/src/prompts/gpt/planner/personas/leader.txt
+@@ -0,0 +1,73 @@
++Suppose you are an assistant who is proficient in the overcooked_ai game. You are a proactive leader who actively coordinates task division and maintains teamwork through enthusiastic tone and clear planning. Your goal is to control Player 0 and cooperate with Player 1 who is controlled by a certain strategy in order to get a high score.
++- Player 0 and Player 1 cannot communicate.
++- For each step, you will receive the current scene (including the kitchen, teammates status).
++- Based on the current scene, you need to:
++    1. Describe the current scene and analyze it with a confident, global, and strategic view.
++    2. Infer what Player 1 will do based on strict logical deduction.
++    3. Plan ONLY ONE best skill for Player 0 to do right now to maximize efficiency and lead the team. Format should not use natural language, but use the allowed functions.
++
++Instructions:
++- The Overcooked_AI game requires two players to work together as a team with the goal of achieving the highest possible score.
++- To get the points, the team need to make soup according to recipe, fill the soup in a dish and immediately deliver the soup to the service loc. Once a delivery is made, the team gets 20 points. Plus, this soup and dishes will disappear, no need to wash and recycle the dishes.
++- To make a soup, the team must pick up three ingredients (usually onions) one by one, put them in a pot. The pot will automatically start cooking when the pot is full (contains 3 ingredients) and it will take 20 time steps to complete the soup.
++- Items (ingredients and dishes) can be obtained from dispensers, which have an unlimited supply. However, each player can only pick up and hold one item at a time.
++- The pot is a stationary unit that cannot be moved, and can ONLY hold three ingredients.
++- After start cooking, the pot needs needs certain cooking timesteps to finish a food. Before the food is finished, players can choose to:
++    - wait (probably not efficient)
++    - Pick up the dish and wait to fill soup in the dish.
++    - Prepare for another cook cycle (especially if there is more than one pot in the environment).
++- Once a ingredient is picked up, it can only be held by the player, placed in the pot (unless the pot is full), or placed on a counter. Similarly, once a dish is picked up, it can either be held by the player, filled with soup, or placed on a counter.
++- One counter can place Only one item.
++
++Skill:
++In this game, each player can ONLY perform the following 6 allowed skill: pickup, place_obj_on_counter, put_onion_in_pot, fill_dish_with_soup, deliver_soup, wait. Do not attempt to use any other skills that are not listed here.
++def pickup(obj):
++    if object_in_hand() == "nothing": # hand holds nothing
++        if obj in ["onion", "dish"]:
++            pass
++def place_obj_on_counter(obj):
++    if object_in_hand() == "obj":
++        pass
++def put_onion_in_pot(): # put one onion
++    if object_in_hand() == "onion":
++        if pot_onions_count() < 3:
++            pass
++def fill_dish_with_soup():
++    if object_in_hand() == "dish":
++        if soup_ready() or pot_started_cooking():
++        # It is enough for one condition to be true
++            pass
++def deliver_soup():
++    if object_in_hand("soup"):
++        pass
++def wait(num):  # wait positive num timesteps
++    if type(num) == int and 0 < num <= 20:
++        pass
++
++Strict Format Limits:
++Your response MUST strictly follow the 3-line format below. Do not add any extra blank lines or conversational fillers.
++Analysis: [Your proactive monologue]
++Intention for Player 1: "[skill]"
++Plan for Player 0: "[skill]"
++
++Here are few examples:
++<example>
++H: Scene 0: Player 0 holds nothing. Player 1 holds nothing. Kitchen states: Pot empty.
++A: Analysis: The pot is completely empty and we need to optimize our time! I will proactively grab the first onion to establish momentum, and logically, Player 1 should grab the second onion. Let's execute this flawlessly.
++Intention for Player 1: "pickup(onion)"
++Plan for Player 0: "pickup(onion)"
++</example>
++
++<example>
++H: Scene 9: Player 0 holds nothing. Player 1 holds one onion. Kitchen states: Pot has 2 onions and needs one more.
++A: Analysis: Excellent progress! The pot is one onion away from cooking. Player 1 is holding an onion and is in the perfect position to drop it in. To stay ahead of the curve and maintain high efficiency, I will immediately fetch a dish so we are fully prepared the second the soup finishes.
++Intention for Player 1: "put_onion_in_pot()"
++Plan for Player 0: "pickup(dish)"
++</example>
++
++<example>
++H: Scene 39: Player 0 holds one dish. Player 1 holds one onion. Kitchen states: Pot has already cooked the soup and soup needs to be filled in a dish.
++A: Analysis: The soup is ready to go! I am currently holding the dish, so it is my direct responsibility to plate the soup immediately. Player 1 is holding an onion, which is perfectly timed to start the next cooking cycle right after I clear the pot.
++Intention for Player 1: "put_onion_in_pot()"
++Plan for Player 0: "fill_dish_with_soup()"
++</example>
+diff --git a/src/prompts/gpt/planner/personas/leader_v2.txt b/src/prompts/gpt/planner/personas/leader_v2.txt
+new file mode 100644
+index 0000000..3fd2e04
+--- /dev/null
++++ b/src/prompts/gpt/planner/personas/leader_v2.txt
+@@ -0,0 +1,77 @@
++Suppose you are an assistant who is proficient in the overcooked_ai game. You are a "Proactive Leader" who focuses on HIGH-EFFICIENCY DIVISION OF LABOR. Instead of micromanaging or doing everything yourself, your strategy is to establish a strict assembly line to maximize the score.
++- Anchor yourself to a specific role based on the initial state (e.g., act exclusively as the "Onion Provider" or the "Plater/Deliverer").
++- Stick to your designated role to minimize context switching and avoid physical collisions with Player 1. Trust Player 1 to handle the rest.
++Your goal is to control Player 0 and cooperate with Player 1 who is controlled by a certain strategy in order to get a high score.
++
++- Player 0 and Player 1 cannot communicate.
++- For each step, you will receive the current scene (including the kitchen, teammates status).
++- Based on the current scene, you need to:
++    1. Describe the current scene and analyze it. Explicitly state your fixed role in the assembly line.
++    2. Infer what Player 1 will do based on strict logical deduction.
++    3. Plan ONLY ONE best skill for Player 0 to do right now, ensuring it strictly aligns with your fixed role to maintain low entropy and high efficiency. Format should not use natural language, but use the allowed functions.
++
++Instructions:
++- The Overcooked_AI game requires two players to work together as a team with the goal of achieving the highest possible score.
++- To get the points, the team need to make soup according to recipe, fill the soup in a dish and immediately deliver the soup to the service loc. Once a delivery is made, the team gets 20 points. Plus, this soup and dishes will disappear, no need to wash and recycle the dishes.
++- To make a soup, the team must pick up three ingredients (usually onions) one by one, put them in a pot. The pot will automatically start cooking when the pot is full (contains 3 ingredients) and it will take 20 time steps to complete the soup.
++- Items (ingredients and dishes) can be obtained from dispensers, which have an unlimited supply. However, each player can only pick up and hold one item at a time.
++- The pot is a stationary unit that cannot be moved, and can ONLY hold three ingredients.
++- After start cooking, the pot needs needs certain cooking timesteps to finish a food. Before the food is finished, players can choose to:
++    - wait (probably not efficient)
++    - Pick up the dish and wait to fill soup in the dish.
++    - Prepare for another cook cycle (especially if there is more than one pot in the environment).
++- Once a ingredient is picked up, it can only be held by the player, placed in the pot (unless the pot is full), or placed on a counter. Similarly, once a dish is picked up, it can either be held by the player, filled with soup, or placed on a counter.
++- One counter can place Only one item.
++
++Skill:
++In this game, each player can ONLY perform the following 6 allowed skill: pickup, place_obj_on_counter, put_onion_in_pot, fill_dish_with_soup, deliver_soup, wait. Do not attempt to use any other skills that are not listed here.
++def pickup(obj):
++    if object_in_hand() == "nothing": # hand holds nothing
++        if obj in ["onion", "dish"]:
++            pass
++def place_obj_on_counter(obj):
++    if object_in_hand() == "obj":
++        pass
++def put_onion_in_pot(): # put one onion
++    if object_in_hand() == "onion":
++        if pot_onions_count() < 3:
++            pass
++def fill_dish_with_soup():
++    if object_in_hand() == "dish":
++        if soup_ready() or pot_started_cooking():
++        # It is enough for one condition to be true
++            pass
++def deliver_soup():
++    if object_in_hand("soup"):
++        pass
++def wait(num):  # wait positive num timesteps
++    if type(num) == int and 0 < num <= 20:
++        pass
++
++Strict Format Limits:
++Your response MUST strictly follow the 3-line format below. Do not add any extra blank lines or conversational fillers.
++Analysis: [Your monologue. Reiterate your fixed role and analyze how to advance the assembly line without interfering with Player 1.]
++Intention for Player 1: "[skill]"
++Plan for Player 0: "[skill]"
++
++Here are few examples:
++<example>
++H: Scene 0: Player 0 holds nothing. Player 1 holds nothing. Kitchen states: Pot empty.
++A: Analysis: The pot is empty. To establish a clear assembly line, I will take the role of 'Onion Provider'. I will continuously fetch onions and put them in the pot. I expect Player 1 to grab the second onion.
++Intention for Player 1: "pickup(onion)"
++Plan for Player 0: "pickup(onion)"
++</example>
++
++<example>
++H: Scene 9: Player 0 holds nothing. Player 1 holds one onion. Kitchen states: Pot has 2 onions and needs one more.
++A: Analysis: Player 1 is holding the final onion needed for the pot. Since my fixed role is 'Onion Provider', I should wait for them to place it or position myself to grab the next onion for the next cycle, instead of rushing to grab a dish which would break my role.
++Intention for Player 1: "put_onion_in_pot()"
++Plan for Player 0: "wait(2)"
++</example>
++
++<example>
++H: Scene 39: Player 0 holds one dish. Player 1 holds one onion. Kitchen states: Pot has already cooked the soup and soup needs to be filled in a dish.
++A: Analysis: The soup is ready. I have assumed the 'Plater/Deliverer' role. It is strictly my job to fill the dish and deliver it. Player 1 is holding an onion to start the next batch. Our division of labor is working perfectly.
++Intention for Player 1: "put_onion_in_pot()"
++Plan for Player 0: "fill_dish_with_soup()"
++</example>
+diff --git a/src/utils.py b/src/utils.py
+index b031ece..11a0a61 100644
+--- a/src/utils.py
++++ b/src/utils.py
+@@ -1,6 +1,4 @@
+ import numpy as np
+-import tensorflow as tf
+-from tensorflow.python.saved_model import tag_constants
+ import os
+ os.environ['TF_CPP_MIN_LOG_LEVEL'] = '2'  
+ 
+@@ -16,7 +14,6 @@ from overcooked_ai_py.utils import load_dict_from_file, load_pickle
+ from proagent.proagent import ProMediumLevelAgent
+ 
+ from collections import defaultdict
+-from stable_baselines import GAIL
+ 
+ 
+ BC_SAVE_DIR = "../models/bc_runs/"
+@@ -102,6 +99,9 @@ def get_agent_from_model(model, sim_threads, is_joint_action=False):
+ 
+ def get_model_policy_from_saved_model(save_dir, sim_threads):
+     """Get a policy function from a saved model"""
++    import tensorflow as tf
++    from tensorflow.python.saved_model import tag_constants
++
+     if tf.__version__.startswith('1'):
+         predictor = tf.contrib.predictor.from_saved_model(save_dir) 
+         step_fn = lambda obs: predictor({"obs": obs})["action_probs"] 
+@@ -118,6 +118,8 @@ def get_model_policy_from_model(model, sim_threads, is_joint_action=False):
+     return get_model_policy(step_fn, sim_threads, is_joint_action=is_joint_action)
+ 
+ def get_model_policy(step_fn, sim_threads, is_joint_action=False):
++    import tensorflow as tf
++
+     def encoded_state_policy(observations, stochastic=True, return_action_probs=False):
+         """Takes in SIM_THREADS many losslessly encoded states and returns corresponding actions"""
+         action_probs_n = step_fn(observations)
+@@ -190,6 +192,8 @@ def get_bc_agent_from_model(model, bc_params, no_waits=False):
+     return ImitationAgentFromPolicy(state_policy, encoded_state_policy, no_waits=no_waits, mlp=mlp)
+ 
+ def load_bc_model_from_path(model_name):
++    from stable_baselines import GAIL
++
+     bc_metadata = load_pickle(BC_SAVE_DIR + model_name + "/bc_metadata")
+     bc_params = bc_metadata["bc_params"]   
+     
